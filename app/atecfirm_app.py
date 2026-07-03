@@ -80,6 +80,24 @@ CONFIG_PATH = _ruta_config()
 # la 2ª firma y la verificación puedan identificar el informe en la nube.
 CLAVE_ID = "ATECFirmId:"
 
+# Claves de la plantilla que la empresa puede ajustar desde su panel web.
+# Todo lo demás del config local se respeta tal cual.
+CLAVES_PLANTILLA = ("pagina", "calibro_rect", "reviso_rect",
+                    "firma_calibro_rect", "firma_visible_rect",
+                    "font_size", "border_width")
+
+
+def aplicar_plantilla_nube(cfg: dict, config_nube: dict) -> bool:
+    """Sobrepone la plantilla ajustada en el panel web (empresas.config.qr)
+    sobre los defaults locales. Devuelve True si se aplicó algo."""
+    qr_nube = (config_nube or {}).get("qr") or {}
+    aplicado = False
+    for k in CLAVES_PLANTILLA:
+        if k in qr_nube:
+            cfg["qr"][k] = qr_nube[k]
+            aplicado = True
+    return aplicado
+
 
 def cargar_config():
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -590,6 +608,13 @@ class App(tk.Tk):
                 self.btn_firmar.config(state="disabled")
                 self.estado.config(text=f"✗ {lic.get('mensaje', 'La firma está deshabilitada.')}", fg="#fca5a5")
                 return messagebox.showwarning("Suscripción", lic.get("mensaje", "La firma está deshabilitada."))
+
+            # Plantilla de la empresa (ajustada en el panel web); si no hay o
+            # falla la consulta, se usan los valores locales por defecto.
+            try:
+                aplicar_plantilla_nube(self.cfg, self.nube.config_empresa(lic["empresa_id"]))
+            except Exception:
+                pass
 
             self.estado.config(text="Firmando…", fg="#cfd8e6"); self.update()
             salida, ya_firmado, aviso = procesar(

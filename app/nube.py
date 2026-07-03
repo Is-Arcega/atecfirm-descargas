@@ -131,6 +131,15 @@ class ClienteNube:
             raise ErrorNube("Inicia sesión en ATECFirm.")
         return self._req("POST", f"{self.api}/functions/v1/licencia-check", {})
 
+    def config_empresa(self, empresa_id: str) -> dict:
+        """Config de la empresa (plantilla de recuadros ajustada en el panel web).
+        Devuelve {} si no hay nada configurado."""
+        filas = self._req("GET",
+                          f"{self.api}/rest/v1/empresas?id=eq.{empresa_id}&select=config")
+        if filas and isinstance(filas, list):
+            return filas[0].get("config") or {}
+        return {}
+
     # ── Registro de informes/firmas ──────────────────────────
     def crear_informe(self, empresa_id: str, nombre_archivo: str) -> str:
         filas = self._req(
