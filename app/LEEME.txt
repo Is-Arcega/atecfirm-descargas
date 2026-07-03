@@ -1,0 +1,55 @@
+ATECFirm — App local de firma de informes
+==========================================
+
+QUÉ HACE
+--------
+Firma informes de calibración en PDF con la e.firma del SAT (firma electrónica
+avanzada, estándar PAdES), con recuadro de firma visible.
+Firman 2 personas, en 2 pasos, cada una con su propia e.firma:
+  1) CALIBRÓ (quien realizó)  → recuadro izquierdo
+  2) REVISÓ  (signatario)     → recuadro derecho
+La segunda firma NO invalida la primera (firma incremental).
+
+SEGURIDAD
+---------
+· Tu llave privada (.key) y tu contraseña NUNCA salen de esta computadora.
+· La nube de ATECFirm solo recibe: tu sesión (correo), el estado de tu
+  suscripción y el registro del informe firmado (nombre, hash, firmante, rol).
+· La contraseña se pide en cada firma y no se guarda.
+
+REQUISITOS
+----------
+· Cuenta de empresa en https://atecfirm.pages.dev (con suscripción activa).
+· e.firma vigente del SAT de cada firmante (.cer, .key y contraseña).
+· Python 3.12 (en Windows, marcar "Add Python to PATH" al instalar).
+· Conexión a internet (para validar la suscripción y registrar el informe).
+
+INSTALACIÓN
+-----------
+1) En esta carpeta:
+     python3.12 -m pip install --prefer-binary -r requirements.txt
+2) Ejecutar:
+     python3.12 atecfirm_app.py
+
+USO (2 PASOS)
+-------------
+PASO 1 — CALIBRÓ:
+  · Inicia sesión con tu cuenta de ATECFirm (se recuerda).
+  · Elige el informe PDF (sin firmar), rol CALIBRÓ, tu .cer/.key y contraseña.
+  · "Firmar informe" → genera "<nombre> (firmado).pdf" con tu firma.
+PASO 2 — REVISÓ:
+  · Abre ESE MISMO PDF "(firmado)", rol REVISÓ, TU PROPIA e.firma.
+  · "Firmar informe" → el PDF queda con las 2 firmas y se registra en el panel.
+
+SI ALGO FALLA
+-------------
+· "Correo o contraseña incorrectos" al entrar → es la cuenta de ATECFirm
+  (la del panel web), no la contraseña de tu e.firma.
+· "La firma se activará al realizar el primer pago" → tu empresa está
+  registrada pero la suscripción no está activa. Contáctanos.
+· "Contraseña incorrecta" al firmar → revisa la etiqueta verde: puede que
+  estén cargados el .cer/.key de la otra persona. Cada rol recuerda su e.firma.
+· Adobe muestra "identidad desconocida" → normal (el SAT no está en la lista
+  de confianza de Adobe). La firma es válida; verifícala con la app
+  ("Verificar firma de un PDF").
+· El PDF no se puede escribir en el paso 2 → ciérralo en Preview/Acrobat.

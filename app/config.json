@@ -1,0 +1,18 @@
+{
+  "api": {
+    "url": "https://xajumvzryhxrhhhravxd.supabase.co",
+    "anon_key": "sb_publishable_Hg7SWJ79PEBSOoyHgjn7mw_tIV1PM_D",
+    "_nota": "url y anon_key son públicos (identifican el proyecto, no dan acceso a datos)."
+  },
+  "qr": {
+    "pagina": "ultima",
+    "calibro_rect": [213, 597, 271, 652],
+    "reviso_rect": [425, 597, 484, 653],
+    "firma_calibro_rect": [193, 592, 343, 634],
+    "firma_visible_rect": [405, 592, 555, 634],
+    "font_size": 6,
+    "border_width": 1,
+    "_nota": "Coordenadas en puntos PDF (origen arriba-izquierda). firma_calibro_rect = recuadro visible de CALIBRÓ (izquierda); firma_visible_rect = el de REVISÓ (derecha). calibro_rect/reviso_rect = zonas de sellos viejos de la plantilla que se tapan en blanco. Ajustar según la plantilla de cada empresa."
+  },
+  "firmas": {}
+}

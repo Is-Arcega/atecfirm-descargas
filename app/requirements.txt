@@ -1,0 +1,8 @@
+pymupdf
+qrcode
+pillow
+cryptography
+asn1crypto
+pyhanko
+pyhanko-certvalidator
+certifi

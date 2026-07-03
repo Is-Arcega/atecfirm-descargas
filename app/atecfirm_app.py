@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ATECFirm — App local de firma de informes
+=========================================
+Firma informes de calibración con la e.firma del SAT (PAdES) mostrando un
+recuadro de firma VISIBLE. Firman 2 personas, cada una
+con su propia e.firma:
+  · CALIBRÓ (quien realizó)  → recuadro izquierdo
+  · REVISÓ  (signatario)     → recuadro derecho
+Se firma en 2 pasos: primero CALIBRÓ; luego REVISÓ abre ese PDF y agrega su
+firma sin invalidar la anterior (firma incremental).
+
+SEGURIDAD: el .cer/.key y la contraseña NUNCA salen de esta computadora.
+La nube de ATECFirm solo recibe: tu sesión (email), el estado de la licencia
+y el REGISTRO del informe firmado (nombre, hash SHA-256, firmante, rol).
+
+Requiere cuenta de empresa en https://atecfirm.pages.dev y suscripción activa.
+
+Uso: `python3 atecfirm_app.py` · Requiere: pip install -r requirements.txt
+"""
+
+import hashlib
+import io, json, os, sys, traceback
+
+# ── Dependencias ──
+try:
+    import fitz                      # pymupdf
+    from cryptography.hazmat.primitives import serialization
+    from asn1crypto import x509 as a_x509, keys as a_keys
+    from pyhanko.sign import signers, fields
+    from pyhanko.stamp import TextStampStyle
+    from pyhanko_certvalidator.registry import SimpleCertificateStore
+    from pyhanko_certvalidator import ValidationContext
+    from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+    from pyhanko.pdf_utils.reader import PdfFileReader
+    from pyhanko.sign.validation import validate_pdf_signature
+
+    # PARCHE e.firma SAT: el campo unique_identifier (OID 2.5.4.45 = RFC) viene
+    # codificado como texto en vez de BitString; asn1crypto es estricto y falla.
+    # Lo mapeamos a DirectoryString para poder leer el certificado del SAT.
+    from asn1crypto import x509 as _ax509
+    _ax509.NameTypeAndValue._oid_specs['unique_identifier'] = _ax509.DirectoryString
+except Exception as e:
+    print("Faltan dependencias. Ejecuta:  pip install -r requirements.txt")
+    print("Detalle:", e)
+    sys.exit(1)
+
+import logging
+for _n in ("pyhanko", "pyhanko_certvalidator", "pyhanko.sign.validation"):
+    logging.getLogger(_n).setLevel(logging.CRITICAL)
+
+import tkinter as tk
+from tkinter import filedialog, messagebox
+
+from nube import ClienteNube, ErrorNube
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+
+
+def _ruta_config():
+    """Ruta del config.json. En la app empaquetada (PyInstaller) el bundle no es
+    escribible, así que el config vive en ~/.atecfirm/ y se copia del bundle la
+    primera vez. En desarrollo se usa el de esta carpeta."""
+    if getattr(sys, "frozen", False):
+        d = os.path.join(os.path.expanduser("~"), ".atecfirm")
+        os.makedirs(d, exist_ok=True)
+        destino = os.path.join(d, "config.json")
+        if not os.path.exists(destino):
+            import shutil
+            base = getattr(sys, "_MEIPASS", AQUI)
+            shutil.copy(os.path.join(base, "config.json"), destino)
+        return destino
+    return os.path.join(AQUI, "config.json")
+
+
+CONFIG_PATH = _ruta_config()
+
+# Marca que se guarda en los metadatos del PDF (antes de la 1ª firma) para que
+# la 2ª firma y la verificación puedan identificar el informe en la nube.
+CLAVE_ID = "ATECFirmId:"
+
+
+def cargar_config():
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def guardar_config(cfg):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+# ── e.firma POR ROL ──────────────────────────────────────────
+# Cada firmante (CALIBRÓ / REVISÓ) recuerda SU PROPIA e.firma, para que
+# REVISÓ nunca cargue por error la llave de CALIBRÓ.
+def rol_paths(cfg, rol):
+    d = (cfg.get("firmas") or {}).get(rol) or {}
+    return d.get("cer"), d.get("key")
+
+
+def set_rol_paths(cfg, rol, cer=None, key=None):
+    d = cfg.setdefault("firmas", {}).setdefault(rol, {})
+    if cer is not None:
+        d["cer"] = cer
+    if key is not None:
+        d["key"] = key
+
+
+def leer_titular(cer_path):
+    """Devuelve 'NOMBRE · RFC' del .cer, o None si no se puede leer."""
+    try:
+        with open(cer_path, "rb") as f:
+            c = a_x509.Certificate.load(f.read())
+        subj = c.subject.native
+        cn = subj.get("common_name") or "?"
+        rfc = subj.get("serial_number") or ""
+        return cn + (f" · {rfc}" if rfc else "")
+    except Exception:
+        return None
+
+
+def datos_firmante(cer_path):
+    """(nombre, rfc) del titular del .cer — para el sello y el registro en nube."""
+    try:
+        with open(cer_path, "rb") as f:
+            c = a_x509.Certificate.load(f.read())
+        subj = c.subject.native
+        return subj.get("common_name") or "Firmante", subj.get("serial_number") or ""
+    except Exception:
+        return "Firmante", ""
+
+
+# ────────────────────────────────────────────────────────────
+#  LÓGICA DE FIRMA (local, igual que la herramienta probada)
+# ────────────────────────────────────────────────────────────
+def _pagina_idx(doc, cfg):
+    return doc.page_count - 1 if cfg["qr"]["pagina"] == "ultima" else int(cfg["qr"]["pagina"])
+
+
+def tiene_firma(pdf_bytes: bytes) -> bool:
+    """True si el PDF ya tiene al menos una firma digital embebida."""
+    try:
+        r = PdfFileReader(io.BytesIO(pdf_bytes))
+        return len(list(r.embedded_signatures)) > 0
+    except Exception:
+        return False
+
+
+def leer_informe_id(pdf_bytes: bytes):
+    """Extrae el id de informe (nube) guardado en los metadatos del PDF, si existe."""
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        kw = (doc.metadata or {}).get("keywords") or ""
+        doc.close()
+        if CLAVE_ID in kw:
+            return kw.split(CLAVE_ID, 1)[1].split()[0].strip()
+    except Exception:
+        pass
+    return None
+
+
+def preparar_pdf(pdf_bytes: bytes, cfg: dict, informe_id: str) -> bytes:
+    """SOLO en PDF SIN firmar: tapa en blanco las zonas de firma (cubre QR/sellos
+    viejos de la plantilla) y guarda el id del informe en los metadatos para que
+    la 2ª firma y la verificación lo identifiquen. Modificar la página después
+    de firmar invalidaría la firma anterior, por eso solo se hace aquí."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    page = doc[_pagina_idx(doc, cfg)]
+
+    for clave in ("firma_calibro_rect", "firma_visible_rect"):
+        x0, y0, x1, y1 = cfg["qr"][clave]
+        page.draw_rect(fitz.Rect(x0, y0, x1, y1) + (-2, -2, 2, 2),
+                       color=(1, 1, 1), fill=(1, 1, 1))
+
+    meta = dict(doc.metadata or {})
+    meta["keywords"] = (CLAVE_ID + informe_id)
+    doc.set_metadata(meta)
+
+    out = io.BytesIO()
+    doc.save(out)
+    doc.close()
+    return out.getvalue()
+
+
+def _cargar_signer(cer_path, key_path, password):
+    with open(cer_path, "rb") as f:
+        cer_der = f.read()
+    with open(key_path, "rb") as f:
+        key_der = f.read()
+    a_cert = a_x509.Certificate.load(cer_der)
+    priv = serialization.load_der_private_key(key_der, password.encode("utf-8"))
+    unenc = priv.private_bytes(serialization.Encoding.DER,
+                               serialization.PrivateFormat.PKCS8,
+                               serialization.NoEncryption())
+    a_key = a_keys.PrivateKeyInfo.load(unenc)
+    store = SimpleCertificateStore()
+    store.register(a_cert)
+    return signers.SimpleSigner(signing_cert=a_cert, signing_key=a_key, cert_registry=store)
+
+
+# Rol -> (clave del recuadro en config, etiqueta para el sello visible)
+ROLES = {
+    "CALIBRO": ("firma_calibro_rect", "CALIBRO"),
+    "REVISO":  ("firma_visible_rect", "REVISO"),
+}
+
+
+def firmar_visible(pdf_bytes: bytes, cer_path: str, key_path: str,
+                   password: str, cfg: dict, rol: str) -> bytes:
+    """Agrega una firma e.firma (PAdES) con recuadro VISIBLE en la zona del rol
+    (CALIBRO = izquierda, REVISO = derecha). Es incremental:
+    si el PDF ya tenía otra firma, esa firma anterior se conserva válida."""
+    rect_key, etiqueta = ROLES[rol]
+    signer = _cargar_signer(cer_path, key_path, password)
+
+    # Geometría de la página (pymupdf top-left -> PDF bottom-left)
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    idx = _pagina_idx(doc, cfg)
+    H = doc[idx].rect.height
+    doc.close()
+    x0, y0, x1, y1 = cfg["qr"][rect_key]
+    box = (x0, H - y1, x1, H - y0)
+
+    import time
+    field_name = f"Firma_{rol}_{int(time.time())}"
+
+    w = IncrementalPdfFileWriter(io.BytesIO(pdf_bytes))
+    fields.append_signature_field(
+        w, fields.SigFieldSpec(sig_field_name=field_name, on_page=idx, box=box)
+    )
+    meta = signers.PdfSignatureMetadata(
+        field_name=field_name,
+        reason=f"{etiqueta} - Informe de calibracion - firmado con ATECFirm",
+        location="Mexico",
+    )
+    nombre, _rfc = datos_firmante(cer_path)
+    nombre = nombre.replace("%", "%%")
+    font_size = cfg["qr"].get("font_size", 6)
+    border_width = cfg["qr"].get("border_width", 1)
+    from pyhanko.pdf_utils.text import TextBoxStyle
+    estilo = TextStampStyle(
+        stamp_text=f"{etiqueta} - e.firma SAT\n{nombre}\n%(ts)s\nDocumento verificable",
+        background=None,
+        border_width=border_width,
+        text_box_style=TextBoxStyle(font_size=font_size),
+    )
+    ps = signers.PdfSigner(meta, signer=signer, stamp_style=estilo)
+    out = io.BytesIO()
+    ps.sign_pdf(w, output=out)
+    return out.getvalue()
+
+
+def _ruta_salida(pdf_path):
+    carpeta = os.path.dirname(pdf_path)
+    nombre = os.path.splitext(os.path.basename(pdf_path))[0]
+    nombre = nombre.replace(" (firmado)", "").strip()
+    return os.path.join(carpeta, f"{nombre} (firmado).pdf")
+
+
+def procesar(pdf_path, cfg, rol, cer, key, password, nube: ClienteNube, empresa_id: str):
+    """Orquesta una firma completa, conectada a la nube:
+      1. PDF sin firmar → crea el informe en la nube (obtiene id), tapa zonas y
+         guarda el id en metadatos. PDF ya firmado → lee el id de los metadatos.
+      2. Firma local con recuadro visible.
+      3. Registra la firma (hash SHA-256 del PDF final, firmante, rol) en la nube.
+    Devuelve (ruta_salida, ya_firmado, aviso_nube)."""
+    with open(pdf_path, "rb") as f:
+        pdf_bytes = f.read()
+
+    ya_firmado = tiene_firma(pdf_bytes)
+
+    if not ya_firmado:
+        informe_id = nube.crear_informe(empresa_id, os.path.basename(_ruta_salida(pdf_path)))
+        pdf_bytes = preparar_pdf(pdf_bytes, cfg, informe_id)
+    else:
+        informe_id = leer_informe_id(pdf_bytes)
+        if not informe_id:
+            # PDF firmado con una versión anterior (sin id): se registra como nuevo
+            informe_id = nube.crear_informe(empresa_id, os.path.basename(_ruta_salida(pdf_path)))
+
+    firmado = firmar_visible(pdf_bytes, cer, key, password, cfg, rol)
+    salida = _ruta_salida(pdf_path)
+    with open(salida, "wb") as f:
+        f.write(firmado)
+
+    # Registro en nube (si falla, el PDF YA quedó firmado; solo avisamos)
+    aviso = ""
+    try:
+        nombre, rfc = datos_firmante(cer)
+        hash_final = hashlib.sha256(firmado).hexdigest()
+        nube.registrar_firma(informe_id, empresa_id, nombre, rfc, rol,
+                             hash_final, es_segunda=ya_firmado)
+    except Exception as e:
+        aviso = (f"\n\n⚠ El PDF quedó firmado, pero no se pudo registrar en la nube: {e}\n"
+                 "El panel web no mostrará este informe hasta reintentar.")
+    return salida, ya_firmado, aviso
+
+
+def verificar_pdf(path):
+    """(firmado:bool, mensaje:str) revisando las firmas digitales del PDF."""
+    with open(path, "rb") as f:
+        r = PdfFileReader(f)
+        sigs = list(r.embedded_signatures)
+        if not sigs:
+            return False, "Este PDF NO tiene firma digital."
+        lineas = []
+        for i, sig in enumerate(sigs, 1):
+            try:
+                st = validate_pdf_signature(sig, ValidationContext(allow_fetching=False))
+                intact = st.intact
+            except Exception:
+                intact = None
+            cert = sig.signer_cert
+            subj = cert.subject.native if cert else {}
+            nombre = subj.get("common_name") or "—"
+            rfc = subj.get("serial_number") or ""
+            if intact is True:
+                estado = "íntegro — sin alteraciones desde que se firmó"
+            elif intact is False:
+                estado = "⚠ ALTERADO después de firmar"
+            else:
+                estado = "no se pudo determinar la integridad"
+            lineas.append(f"Firma {i}: {nombre}" + (f"  ({rfc})" if rfc else "") + f"\n   → {estado}")
+        return True, "✓ PDF FIRMADO DIGITALMENTE\n\n" + "\n\n".join(lineas)
+
+
+# ────────────────────────────────────────────────────────────
+#  INTERFAZ
+# ────────────────────────────────────────────────────────────
+BG = "#0A0E1A"
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("ATECFirm · Firmar informe")
+        self.geometry("560x640")
+        self.configure(bg=BG)
+        self.cfg = cargar_config()
+        self.pdf_path = None
+        self.nube = ClienteNube(self.cfg["api"]["url"], self.cfg["api"]["anon_key"])
+        self.licencia = None  # respuesta de licencia-check
+        if self.nube.reanudar_sesion():
+            self._build_main()
+        else:
+            self._build_login()
+
+    # ── Pantalla de login ────────────────────────────────────
+    def _clear(self):
+        for wdg in self.winfo_children():
+            wdg.destroy()
+
+    def _build_login(self):
+        self._clear()
+        tk.Label(self, text="ATECFirm", bg=BG, fg="#ffffff",
+                 font=("Helvetica", 20, "bold")).pack(pady=(60, 4))
+        tk.Label(self, text="Inicia sesión con tu cuenta de empresa\n(la misma del panel web)",
+                 bg=BG, fg="#8a97ad", font=("Helvetica", 10), justify="center").pack(pady=(0, 24))
+
+        cont = tk.Frame(self, bg=BG)
+        cont.pack(padx=60, fill="x")
+        tk.Label(cont, text="Correo electrónico", bg=BG, fg="#cfd8e6",
+                 font=("Helvetica", 11), anchor="w").pack(fill="x", pady=(6, 2))
+        self.email_var = tk.StringVar()
+        tk.Entry(cont, textvariable=self.email_var).pack(fill="x")
+        tk.Label(cont, text="Contraseña", bg=BG, fg="#cfd8e6",
+                 font=("Helvetica", 11), anchor="w").pack(fill="x", pady=(12, 2))
+        self.lpass_var = tk.StringVar()
+        e = tk.Entry(cont, textvariable=self.lpass_var, show="•")
+        e.pack(fill="x")
+        e.bind("<Return>", lambda *_: self._login())
+
+        tk.Button(self, text="Entrar", command=self._login,
+                  bg="#1E3A7B", fg=BG, activebackground="#2a4fa8",
+                  font=("Helvetica", 12, "bold"), relief="flat", height=2
+                  ).pack(fill="x", padx=60, pady=(24, 8))
+        self.login_estado = tk.Label(self, text="", bg=BG, fg="#fca5a5",
+                                     font=("Helvetica", 10), wraplength=440, justify="center")
+        self.login_estado.pack(fill="x", padx=40)
+        tk.Label(self, text="¿Sin cuenta? Registra tu empresa en atecfirm.pages.dev",
+                 bg=BG, fg="#6b7890", font=("Helvetica", 9)).pack(side="bottom", pady=14)
+
+    def _login(self):
+        email, pw = self.email_var.get().strip(), self.lpass_var.get()
+        if not email or not pw:
+            self.login_estado.config(text="Escribe tu correo y contraseña.")
+            return
+        try:
+            self.login_estado.config(text="Conectando…", fg="#cfd8e6"); self.update()
+            self.nube.login(email, pw)
+            self._build_main()
+        except ErrorNube as e:
+            msg = str(e)
+            if "Invalid login credentials" in msg:
+                msg = "Correo o contraseña incorrectos."
+            self.login_estado.config(text=f"✗ {msg}", fg="#fca5a5")
+
+    # ── Pantalla principal ───────────────────────────────────
+    def _lbl(self, parent, txt, **kw):
+        return tk.Label(parent, text=txt, bg=BG, fg="#cfd8e6",
+                        font=("Helvetica", 11), anchor="w", **kw)
+
+    def _build_main(self):
+        self._clear()
+
+        # Barra de cuenta + licencia
+        barra = tk.Frame(self, bg="#111729")
+        barra.pack(fill="x")
+        self.lic_var = tk.StringVar(value=f"Conectado: {self.nube.email} · verificando licencia…")
+        tk.Label(barra, textvariable=self.lic_var, bg="#111729", fg="#8a97ad",
+                 font=("Helvetica", 9), anchor="w").pack(side="left", padx=10, pady=6)
+        tk.Button(barra, text="Salir", command=self._logout, bg="#111729", fg="#8a97ad",
+                  relief="flat", font=("Helvetica", 9)).pack(side="right", padx=6)
+
+        tk.Label(self, text="Firmar informe de calibración", bg=BG, fg="#ffffff",
+                 font=("Helvetica", 16, "bold")).pack(pady=(14, 4))
+        tk.Label(self, text="Firma con tu e.firma del SAT · firman 2 personas (CALIBRÓ y REVISÓ)",
+                 bg=BG, fg="#8a97ad", font=("Helvetica", 10)).pack(pady=(0, 12))
+
+        cont = tk.Frame(self, bg=BG)
+        cont.pack(fill="both", expand=True, padx=24)
+
+        # PDF
+        self._lbl(cont, "1. Informe PDF").pack(fill="x", pady=(6, 2))
+        fr = tk.Frame(cont, bg=BG); fr.pack(fill="x")
+        self.pdf_var = tk.StringVar(value="(ningún archivo)")
+        tk.Entry(fr, textvariable=self.pdf_var, state="readonly").pack(side="left", fill="x", expand=True)
+        tk.Button(fr, text="Examinar…", command=self.elegir_pdf).pack(side="left", padx=(8, 0))
+
+        # ROL
+        self._lbl(cont, "2. ¿Con qué firma firmas tú?").pack(fill="x", pady=(14, 2))
+        self.rol_var = tk.StringVar(value="CALIBRO")
+        frrol = tk.Frame(cont, bg=BG); frrol.pack(fill="x")
+        for val, txt in (("CALIBRO", "CALIBRÓ — quien realizó (recuadro izquierdo)"),
+                         ("REVISO",  "REVISÓ — signatario (recuadro derecho)")):
+            tk.Radiobutton(frrol, text=txt, value=val, variable=self.rol_var,
+                           bg=BG, fg="#cfd8e6", selectcolor="#1b2335",
+                           activebackground=BG, activeforeground="#ffffff",
+                           font=("Helvetica", 10), anchor="w").pack(fill="x")
+        tk.Label(cont, text="Primero firma CALIBRÓ; luego REVISÓ abre ese PDF y agrega su firma "
+                            "(la primera se conserva). Cada firmante usa SU PROPIA e.firma.",
+                 bg=BG, fg="#6b7890", font=("Helvetica", 9), anchor="w",
+                 wraplength=480, justify="left").pack(fill="x", pady=(4, 0))
+        self.rol_var.trace_add("write", lambda *a: self._cargar_paths_rol())
+
+        # e.firma
+        self._lbl(cont, "3. e.firma — Certificado (.cer)").pack(fill="x", pady=(14, 2))
+        fr2 = tk.Frame(cont, bg=BG); fr2.pack(fill="x")
+        self.cer_var = tk.StringVar(value="(elegir .cer)")
+        tk.Entry(fr2, textvariable=self.cer_var, state="readonly").pack(side="left", fill="x", expand=True)
+        tk.Button(fr2, text="…", command=self.elegir_cer).pack(side="left", padx=(8, 0))
+
+        self._lbl(cont, "   e.firma — Llave privada (.key)").pack(fill="x", pady=(8, 2))
+        fr3 = tk.Frame(cont, bg=BG); fr3.pack(fill="x")
+        self.key_var = tk.StringVar(value="(elegir .key)")
+        tk.Entry(fr3, textvariable=self.key_var, state="readonly").pack(side="left", fill="x", expand=True)
+        tk.Button(fr3, text="…", command=self.elegir_key).pack(side="left", padx=(8, 0))
+
+        self.titular_var = tk.StringVar(value="")
+        tk.Label(cont, textvariable=self.titular_var, bg=BG, fg="#86efac",
+                 font=("Helvetica", 9, "bold"), anchor="w", wraplength=480,
+                 justify="left").pack(fill="x", pady=(6, 0))
+
+        self._cargar_paths_rol()
+
+        self._lbl(cont, "4. Contraseña de la e.firma").pack(fill="x", pady=(14, 2))
+        self.pass_var = tk.StringVar()
+        tk.Entry(cont, textvariable=self.pass_var, show="•").pack(fill="x")
+
+        self.btn_firmar = tk.Button(self, text="Firmar informe", command=self.firmar,
+                                    bg="#1E3A7B", fg=BG, activebackground="#2a4fa8",
+                                    font=("Helvetica", 12, "bold"), relief="flat", height=2)
+        self.btn_firmar.pack(fill="x", padx=24, pady=(16, 6))
+
+        tk.Button(self, text="Verificar firma de un PDF", command=self.verificar,
+                  bg="#1b2335", fg="#cfd8e6", activebackground="#26324a",
+                  font=("Helvetica", 11), relief="flat", height=1).pack(fill="x", padx=24, pady=(0, 12))
+
+        self.estado = tk.Label(self, text="", bg=BG, fg="#8a97ad",
+                               font=("Helvetica", 10), wraplength=510, justify="left")
+        self.estado.pack(fill="x", padx=24)
+
+        # Consultar licencia al entrar (asíncrono simple con after)
+        self.after(100, self._refrescar_licencia)
+
+    def _logout(self):
+        self.nube.cerrar_sesion()
+        self._build_login()
+
+    def _refrescar_licencia(self):
+        try:
+            lic = self.nube.licencia()
+            self.licencia = lic
+            estado = lic.get("estado")
+            txt = {"activa": "Suscripción activa ✓",
+                   "en_gracia": f"Pago pendiente — quedan {lic.get('dias_gracia_restantes', '?')} día(s) de gracia",
+                   "pendiente_pago": "Pendiente de pago — la firma se activa con el primer pago",
+                   "pausada": "Servicio PAUSADO por falta de pago",
+                   "cancelada": "Suscripción cancelada"}.get(estado, estado)
+            color = "#86efac" if lic.get("puede_firmar") else "#fca5a5"
+            self.lic_var.set(f"Conectado: {self.nube.email} · {txt}")
+            if not lic.get("puede_firmar"):
+                self.btn_firmar.config(state="disabled")
+                self.estado.config(text=f"✗ {lic.get('mensaje', 'La firma está deshabilitada.')}", fg=color)
+            else:
+                self.btn_firmar.config(state="normal")
+                if estado == "en_gracia":
+                    self.estado.config(text=f"⚠ {lic.get('mensaje', '')}", fg="#fbbf24")
+        except ErrorNube as e:
+            self.licencia = None
+            self.btn_firmar.config(state="disabled")
+            self.lic_var.set(f"Conectado: {self.nube.email} · sin conexión")
+            self.estado.config(text=f"✗ {e}", fg="#fca5a5")
+
+    def elegir_pdf(self):
+        p = filedialog.askopenfilename(filetypes=[("PDF", "*.pdf")])
+        if p:
+            self.pdf_path = p
+            self.pdf_var.set(os.path.basename(p))
+
+    def verificar(self):
+        p = filedialog.askopenfilename(title="Elige el PDF a verificar", filetypes=[("PDF", "*.pdf")])
+        if not p:
+            return
+        try:
+            self.estado.config(text="Verificando…", fg="#cfd8e6"); self.update()
+            firmado, msg = verificar_pdf(p)
+            self.estado.config(text=msg, fg="#86efac" if firmado else "#fca5a5")
+            (messagebox.showinfo if firmado else messagebox.showwarning)("Verificación de firma", msg)
+        except Exception as e:
+            self.estado.config(text=f"✗ Error: {e}", fg="#fca5a5")
+            messagebox.showerror("Error", str(e))
+
+    def _cargar_paths_rol(self):
+        rol = self.rol_var.get()
+        cer, key = rol_paths(self.cfg, rol)
+        self.cer_var.set(cer or "(elegir .cer)")
+        self.key_var.set(key or "(elegir .key)")
+        self._refresh_titular()
+
+    def _refresh_titular(self):
+        rol = self.rol_var.get()
+        cer, _ = rol_paths(self.cfg, rol)
+        etiqueta = "CALIBRÓ" if rol == "CALIBRO" else "REVISÓ"
+        if cer and os.path.exists(cer):
+            t = leer_titular(cer)
+            self.titular_var.set(f"Firmarás como {etiqueta}: {t}" if t else "")
+        else:
+            self.titular_var.set("")
+
+    def elegir_cer(self):
+        p = filedialog.askopenfilename(filetypes=[("Certificado", "*.cer"), ("Todos", "*.*")])
+        if p:
+            rol = self.rol_var.get()
+            self.cer_var.set(p)
+            set_rol_paths(self.cfg, rol, cer=p)
+            guardar_config(self.cfg)
+            self._refresh_titular()
+
+    def elegir_key(self):
+        p = filedialog.askopenfilename(filetypes=[("Llave", "*.key"), ("Todos", "*.*")])
+        if p:
+            rol = self.rol_var.get()
+            self.key_var.set(p)
+            set_rol_paths(self.cfg, rol, key=p)
+            guardar_config(self.cfg)
+
+    def firmar(self):
+        cer = key = None
+        etiqueta = ""
+        try:
+            if not self.pdf_path:
+                return messagebox.showwarning("Falta", "Elige el informe PDF.")
+            rol = self.rol_var.get()
+            etiqueta = "CALIBRÓ" if rol == "CALIBRO" else "REVISÓ"
+            cer, key = rol_paths(self.cfg, rol)
+            if not cer or not os.path.exists(cer) or not key or not os.path.exists(key):
+                return messagebox.showwarning(
+                    "Falta",
+                    f"Elige el .cer y .key de la e.firma de {etiqueta}.\n"
+                    "Cada firmante usa su propia e.firma.")
+            if not self.pass_var.get():
+                return messagebox.showwarning("Falta", "Escribe la contraseña de la e.firma.")
+
+            # Verificar licencia JUSTO antes de firmar
+            self.estado.config(text="Validando suscripción…", fg="#cfd8e6"); self.update()
+            lic = self.nube.licencia()
+            self.licencia = lic
+            if not lic.get("puede_firmar"):
+                self.btn_firmar.config(state="disabled")
+                self.estado.config(text=f"✗ {lic.get('mensaje', 'La firma está deshabilitada.')}", fg="#fca5a5")
+                return messagebox.showwarning("Suscripción", lic.get("mensaje", "La firma está deshabilitada."))
+
+            self.estado.config(text="Firmando…", fg="#cfd8e6"); self.update()
+            salida, ya_firmado, aviso = procesar(
+                self.pdf_path, self.cfg, rol, cer, key, self.pass_var.get(),
+                nube=self.nube, empresa_id=lic["empresa_id"])
+            self.pass_var.set("")
+            extra = ("\n\nEsta es la 2ª firma: el PDF ya tenía una firma y se conservó."
+                     if ya_firmado else
+                     "\n\nFalta la otra firma: que la otra persona abra ESTE PDF firmado y firme con su rol.")
+            self.estado.config(text=f"✓ Firmado como {etiqueta}:\n{salida}{extra}{aviso}", fg="#86efac")
+            messagebox.showinfo("Firmado", f"Informe firmado como {etiqueta}:\n{salida}{extra}{aviso}")
+        except ErrorNube as e:
+            self.pass_var.set("")
+            self.estado.config(text=f"✗ {e}", fg="#fca5a5")
+            messagebox.showerror("ATECFirm", str(e))
+        except Exception as e:
+            self.pass_var.set("")
+            m = str(e).lower()
+            es_pwd = any(w in m for w in ["decrypt", "mac", "bad", "incorrect",
+                                          "deserialize", "password", "contraseñ"])
+            if es_pwd:
+                titular = leer_titular(cer) if cer else None
+                pista = (f"\n\nNo se pudo abrir la llave de {etiqueta}. Verifica:\n"
+                         f"• Que la contraseña sea la de ESTA e.firma.\n"
+                         f"• Que el .cer/.key cargados sean los de {etiqueta}"
+                         + (f" (ahora están cargados los de: {titular})." if titular else "."))
+            else:
+                pista = f"\n\n(Detalle técnico: {type(e).__name__})"
+            self.estado.config(text=f"✗ Error: {e}", fg="#fca5a5")
+            messagebox.showerror("Error", f"{e}{pista}")
+            traceback.print_exc()
+
+
+if __name__ == "__main__":
+    if "--smoke" in sys.argv:
+        # Verificación sin GUI (para builds/CI): dependencias + config cargan bien.
+        cfg = cargar_config()
+        assert cfg["api"]["url"].startswith("https://"), "config sin api.url"
+        assert "firma_calibro_rect" in cfg["qr"], "config sin recuadros"
+        print("SMOKE OK")
+        sys.exit(0)
+    App().mainloop()

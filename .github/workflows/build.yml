@@ -1,0 +1,41 @@
+name: Build ATECFirm (Windows)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --prefer-binary -r requirements.txt pyinstaller
+
+      - name: Build con PyInstaller
+        run: >
+          python -m PyInstaller --noconfirm --clean --onefile --windowed
+          --name ATECFirm
+          --add-data "config.json;."
+          atecfirm_app.py
+
+      - name: Smoke test del ejecutable
+        run: ./dist/ATECFirm.exe --smoke
+
+      - name: Empaquetar zip
+        run: Compress-Archive -Path dist/ATECFirm.exe -DestinationPath ATECFirm-Windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ATECFirm-Windows
+          path: app/ATECFirm-Windows.zip
+          retention-days: 7
