@@ -3,12 +3,23 @@ ATECFirm — App local de firma de informes
 
 QUÉ HACE
 --------
-Firma informes de calibración en PDF con la e.firma del SAT (firma electrónica
-avanzada, estándar PAdES), con recuadro de firma visible.
-Firman 2 personas, en 2 pasos, cada una con su propia e.firma:
+Firma informes de calibración en PDF, en DOS MODOS (eliges al entrar):
+
+  A) e.firma SAT — firma electrónica AVANZADA (estándar PAdES), con recuadro
+     visible. Validez legal completa; detecta cualquier alteración del PDF.
+     La segunda firma NO invalida la primera (firma incremental).
+
+  B) Firma rápida — firma electrónica SIMPLE con tu trazo o una imagen de tu
+     firma. Más rápida y sin e.firma, pero SIN validez PAdES y no detecta
+     alteraciones. Úsala solo si tu cliente acepta esa modalidad.
+     Puedes dibujar tu firma una vez en el panel web (tarjeta "Mi firma
+     rápida") y la app la usa automáticamente; o cargar aquí un PNG/JPG.
+
+IMPORTANTE: no se pueden mezclar los dos modos en el mismo PDF.
+
+En ambos modos firman 2 personas, en 2 pasos:
   1) CALIBRÓ (quien realizó)  → recuadro izquierdo
   2) REVISÓ  (signatario)     → recuadro derecho
-La segunda firma NO invalida la primera (firma incremental).
 
 SEGURIDAD
 ---------

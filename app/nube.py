@@ -140,11 +140,22 @@ class ClienteNube:
             return filas[0].get("config") or {}
         return {}
 
+    def mi_firma(self):
+        """Imagen de la firma rápida guardada en el panel por el usuario actual
+        (data URL 'data:image/png;base64,...'), o None si no ha guardado una.
+        RLS garantiza que solo se recibe la propia."""
+        filas = self._req("GET", f"{self.api}/rest/v1/firmas_almacenadas?select=imagen")
+        if filas and isinstance(filas, list):
+            return filas[0].get("imagen")
+        return None
+
     # ── Registro de informes/firmas ──────────────────────────
-    def crear_informe(self, empresa_id: str, nombre_archivo: str) -> str:
+    def crear_informe(self, empresa_id: str, nombre_archivo: str,
+                      tipo_firma: str = "avanzada") -> str:
         filas = self._req(
             "POST", f"{self.api}/rest/v1/informes",
-            {"empresa_id": empresa_id, "nombre_archivo": nombre_archivo, "estado": "pendiente"},
+            {"empresa_id": empresa_id, "nombre_archivo": nombre_archivo,
+             "estado": "pendiente", "tipo_firma": tipo_firma},
             headers_extra={"Prefer": "return=representation"},
         )
         return filas[0]["id"]

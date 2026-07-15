@@ -20,6 +20,8 @@ Requiere cuenta de empresa en https://atecfirm.pages.dev y suscripción activa.
 Uso: `python3 atecfirm_app.py` · Requiere: pip install -r requirements.txt
 """
 
+import base64
+import datetime
 import hashlib
 import io, json, os, sys, traceback
 
@@ -288,6 +290,12 @@ def procesar(pdf_path, cfg, rol, cer, key, password, nube: ClienteNube, empresa_
 
     ya_firmado = tiene_firma(pdf_bytes)
 
+    if not ya_firmado and leer_informe_id(pdf_bytes):
+        raise ValueError(
+            "Este PDF ya tiene una firma rápida (simple). No se puede mezclar "
+            "e.firma con firma rápida en el mismo documento: la otra persona "
+            "debe firmar también en modo firma rápida.")
+
     if not ya_firmado:
         informe_id = nube.crear_informe(empresa_id, os.path.basename(_ruta_salida(pdf_path)))
         pdf_bytes = preparar_pdf(pdf_bytes, cfg, informe_id)
@@ -308,6 +316,89 @@ def procesar(pdf_path, cfg, rol, cer, key, password, nube: ClienteNube, empresa_
         nombre, rfc = datos_firmante(cer)
         hash_final = hashlib.sha256(firmado).hexdigest()
         nube.registrar_firma(informe_id, empresa_id, nombre, rfc, rol,
+                             hash_final, es_segunda=ya_firmado)
+    except Exception as e:
+        aviso = (f"\n\n⚠ El PDF quedó firmado, pero no se pudo registrar en la nube: {e}\n"
+                 "El panel web no mostrará este informe hasta reintentar.")
+    return salida, ya_firmado, aviso
+
+
+# ────────────────────────────────────────────────────────────
+#  FIRMA RÁPIDA (firma electrónica SIMPLE: trazo/imagen, sin e.firma)
+#  No es PAdES: no tiene la validez de la e.firma ni detecta alteración
+#  por sí sola. Se registra el hash SHA-256 en la nube como trazabilidad.
+# ────────────────────────────────────────────────────────────
+
+def png_de_dataurl(data_url: str) -> bytes:
+    """'data:image/png;base64,....' -> bytes de la imagen."""
+    if "," in data_url:
+        data_url = data_url.split(",", 1)[1]
+    return base64.b64decode(data_url)
+
+
+def firmar_rapida_visible(pdf_bytes: bytes, cfg: dict, rol: str,
+                          imagen: bytes, nombre: str) -> bytes:
+    """Pega la imagen de la firma + nombre/fecha en el recuadro del rol.
+    Es una firma SIMPLE (visual): no lleva criptografía."""
+    rect_key, etiqueta = ROLES[rol]
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    page = doc[_pagina_idx(doc, cfg)]
+    x0, y0, x1, y1 = cfg["qr"][rect_key]
+    rect = fitz.Rect(x0, y0, x1, y1)
+
+    borde = cfg["qr"].get("border_width", 1)
+    page.draw_rect(rect, color=(0.45, 0.45, 0.45), width=max(0.5, borde * 0.5))
+
+    # Imagen a la izquierda (~55% del recuadro), texto a la derecha
+    ancho = x1 - x0
+    img_rect = fitz.Rect(x0 + 2, y0 + 2, x0 + ancho * 0.55, y1 - 2)
+    txt_rect = fitz.Rect(x0 + ancho * 0.57, y0 + 2, x1 - 2, y1 - 2)
+    page.insert_image(img_rect, stream=imagen, keep_proportion=True)
+
+    fecha = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    texto = f"{etiqueta}\n{nombre}\n{fecha}\nFirma electrónica simple"
+    for fs in (cfg["qr"].get("font_size", 6), 5, 4):
+        sobra = page.insert_textbox(txt_rect, texto, fontsize=fs,
+                                    fontname="helv", color=(0, 0, 0))
+        if sobra >= 0:
+            break
+
+    out = io.BytesIO()
+    doc.save(out)
+    doc.close()
+    return out.getvalue()
+
+
+def procesar_rapida(pdf_path, cfg, rol, imagen: bytes, nombre: str, rfc: str,
+                    nube: ClienteNube, empresa_id: str):
+    """Como procesar(), pero en modo firma rápida (simple, sin e.firma).
+    Devuelve (ruta_salida, ya_firmado, aviso_nube)."""
+    with open(pdf_path, "rb") as f:
+        pdf_bytes = f.read()
+
+    if tiene_firma(pdf_bytes):
+        raise ValueError(
+            "Este PDF ya tiene una firma e.firma (PAdES). No se puede mezclar "
+            "firma rápida con e.firma en el mismo documento: modificarlo "
+            "invalidaría la firma criptográfica existente.")
+
+    informe_id = leer_informe_id(pdf_bytes)
+    ya_firmado = informe_id is not None   # ya pasó la 1ª firma rápida
+
+    if not ya_firmado:
+        informe_id = nube.crear_informe(
+            empresa_id, os.path.basename(_ruta_salida(pdf_path)), tipo_firma="simple")
+        pdf_bytes = preparar_pdf(pdf_bytes, cfg, informe_id)
+
+    firmado = firmar_rapida_visible(pdf_bytes, cfg, rol, imagen, nombre)
+    salida = _ruta_salida(pdf_path)
+    with open(salida, "wb") as f:
+        f.write(firmado)
+
+    aviso = ""
+    try:
+        hash_final = hashlib.sha256(firmado).hexdigest()
+        nube.registrar_firma(informe_id, empresa_id, nombre, rfc or "", rol,
                              hash_final, es_segunda=ya_firmado)
     except Exception as e:
         aviso = (f"\n\n⚠ El PDF quedó firmado, pero no se pudo registrar en la nube: {e}\n"
@@ -358,8 +449,10 @@ class App(tk.Tk):
         self.pdf_path = None
         self.nube = ClienteNube(self.cfg["api"]["url"], self.cfg["api"]["anon_key"])
         self.licencia = None  # respuesta de licencia-check
+        self.firma_rapida_bytes = None   # imagen PNG para el modo firma rápida
+        self.firma_rapida_origen = ""    # "nube" | "archivo"
         if self.nube.reanudar_sesion():
-            self._build_main()
+            self._build_modo()
         else:
             self._build_login()
 
@@ -406,7 +499,7 @@ class App(tk.Tk):
         try:
             self.login_estado.config(text="Conectando…", fg="#cfd8e6"); self.update()
             self.nube.login(email, pw)
-            self._build_main()
+            self._build_modo()
         except ErrorNube as e:
             msg = str(e)
             if "Invalid login credentials" in msg:
@@ -418,10 +511,8 @@ class App(tk.Tk):
         return tk.Label(parent, text=txt, bg=BG, fg="#cfd8e6",
                         font=("Helvetica", 11), anchor="w", **kw)
 
-    def _build_main(self):
-        self._clear()
-
-        # Barra de cuenta + licencia
+    def _barra_superior(self, con_modo=True):
+        """Barra de cuenta + licencia (+ botón para cambiar de modo)."""
         barra = tk.Frame(self, bg="#111729")
         barra.pack(fill="x")
         self.lic_var = tk.StringVar(value=f"Conectado: {self.nube.email} · verificando licencia…")
@@ -429,6 +520,53 @@ class App(tk.Tk):
                  font=("Helvetica", 9), anchor="w").pack(side="left", padx=10, pady=6)
         tk.Button(barra, text="Salir", command=self._logout, bg="#111729", fg="#8a97ad",
                   relief="flat", font=("Helvetica", 9)).pack(side="right", padx=6)
+        if con_modo:
+            tk.Button(barra, text="← Cambiar modo", command=self._build_modo,
+                      bg="#111729", fg="#8a97ad", relief="flat",
+                      font=("Helvetica", 9)).pack(side="right", padx=2)
+
+    # ── Pantalla: elegir modo de firma ───────────────────────
+    def _build_modo(self):
+        self._clear()
+        barra = tk.Frame(self, bg="#111729")
+        barra.pack(fill="x")
+        tk.Label(barra, text=f"Conectado: {self.nube.email}", bg="#111729", fg="#8a97ad",
+                 font=("Helvetica", 9), anchor="w").pack(side="left", padx=10, pady=6)
+        tk.Button(barra, text="Salir", command=self._logout, bg="#111729", fg="#8a97ad",
+                  relief="flat", font=("Helvetica", 9)).pack(side="right", padx=6)
+
+        tk.Label(self, text="¿Cómo quieres firmar?", bg=BG, fg="#ffffff",
+                 font=("Helvetica", 18, "bold")).pack(pady=(46, 6))
+        tk.Label(self, text="Elige el modo de firma para este informe.",
+                 bg=BG, fg="#8a97ad", font=("Helvetica", 10)).pack(pady=(0, 26))
+
+        cont = tk.Frame(self, bg=BG)
+        cont.pack(fill="x", padx=48)
+
+        b1 = tk.Button(cont, command=self._build_main, cursor="hand2",
+                       text="🔐  Firmar con e.firma SAT\n\nFirma electrónica avanzada (PAdES).\n"
+                            "Validez legal completa; detecta cualquier\nalteración del documento.",
+                       bg="#1E3A7B", fg=BG, activebackground="#2a4fa8",
+                       font=("Helvetica", 12, "bold"), relief="flat", justify="center", pady=16)
+        b1.pack(fill="x", pady=(0, 14))
+
+        b2 = tk.Button(cont, command=self._build_rapida, cursor="hand2",
+                       text="✍️  Firma rápida (trazo o imagen)\n\nFirma electrónica simple, sin e.firma.\n"
+                            "Más rápida, pero SIN validez PAdES:\núsala solo si tu cliente la acepta.",
+                       bg="#1b2335", fg="#cfd8e6", activebackground="#26324a",
+                       font=("Helvetica", 12, "bold"), relief="flat", justify="center", pady=16)
+        b2.pack(fill="x")
+
+        tk.Button(self, text="Verificar firma de un PDF", command=self.verificar,
+                  bg=BG, fg="#6b7890", activebackground=BG, relief="flat",
+                  font=("Helvetica", 10, "underline")).pack(pady=(26, 0))
+        self.estado = tk.Label(self, text="", bg=BG, fg="#8a97ad",
+                               font=("Helvetica", 10), wraplength=510, justify="left")
+        self.estado.pack(fill="x", padx=24, pady=(8, 0))
+
+    def _build_main(self):
+        self._clear()
+        self._barra_superior()
 
         tk.Label(self, text="Firmar informe de calibración", bg=BG, fg="#ffffff",
                  font=("Helvetica", 16, "bold")).pack(pady=(14, 4))
@@ -500,6 +638,149 @@ class App(tk.Tk):
 
         # Consultar licencia al entrar (asíncrono simple con after)
         self.after(100, self._refrescar_licencia)
+
+    # ── Pantalla: firma rápida ───────────────────────────────
+    def _build_rapida(self):
+        self._clear()
+        self._barra_superior()
+
+        tk.Label(self, text="Firma rápida", bg=BG, fg="#ffffff",
+                 font=("Helvetica", 16, "bold")).pack(pady=(12, 2))
+        tk.Label(self, text="Firma simple con tu trazo o imagen · firman 2 personas (CALIBRÓ y REVISÓ)",
+                 bg=BG, fg="#8a97ad", font=("Helvetica", 10)).pack(pady=(0, 10))
+
+        cont = tk.Frame(self, bg=BG)
+        cont.pack(fill="both", expand=True, padx=24)
+
+        # PDF
+        self._lbl(cont, "1. Informe PDF").pack(fill="x", pady=(4, 2))
+        fr = tk.Frame(cont, bg=BG); fr.pack(fill="x")
+        self.pdf_var = tk.StringVar(value="(ningún archivo)")
+        tk.Entry(fr, textvariable=self.pdf_var, state="readonly").pack(side="left", fill="x", expand=True)
+        tk.Button(fr, text="Examinar…", command=self.elegir_pdf).pack(side="left", padx=(8, 0))
+
+        # ROL
+        self._lbl(cont, "2. ¿Como quién firmas?").pack(fill="x", pady=(12, 2))
+        self.rol_var = tk.StringVar(value="CALIBRO")
+        frrol = tk.Frame(cont, bg=BG); frrol.pack(fill="x")
+        for val, txt in (("CALIBRO", "CALIBRÓ — quien realizó (recuadro izquierdo)"),
+                         ("REVISO",  "REVISÓ — signatario (recuadro derecho)")):
+            tk.Radiobutton(frrol, text=txt, value=val, variable=self.rol_var,
+                           bg=BG, fg="#cfd8e6", selectcolor="#1b2335",
+                           activebackground=BG, activeforeground="#ffffff",
+                           font=("Helvetica", 10), anchor="w").pack(fill="x")
+
+        # Imagen de la firma
+        self._lbl(cont, "3. Tu firma (imagen)").pack(fill="x", pady=(12, 2))
+        frimg = tk.Frame(cont, bg=BG); frimg.pack(fill="x")
+        self.firma_estado_var = tk.StringVar(value="Buscando tu firma guardada…")
+        tk.Label(frimg, textvariable=self.firma_estado_var, bg=BG, fg="#8a97ad",
+                 font=("Helvetica", 10), anchor="w").pack(side="left", fill="x", expand=True)
+        tk.Button(frimg, text="Cargar imagen…", command=self.elegir_imagen_firma
+                  ).pack(side="left", padx=(8, 0))
+        tk.Label(cont, text="Puedes dibujar y guardar tu firma en el panel web (tarjeta 'Mi firma rápida'); "
+                            "la app la usa automáticamente. O carga aquí un PNG/JPG.",
+                 bg=BG, fg="#6b7890", font=("Helvetica", 9), anchor="w",
+                 wraplength=480, justify="left").pack(fill="x", pady=(4, 0))
+
+        # Nombre / RFC
+        self._lbl(cont, "4. Nombre del firmante *").pack(fill="x", pady=(12, 2))
+        self.nombre_var = tk.StringVar()
+        tk.Entry(cont, textvariable=self.nombre_var).pack(fill="x")
+        self._lbl(cont, "   RFC (opcional)").pack(fill="x", pady=(8, 2))
+        self.rfc_var = tk.StringVar()
+        tk.Entry(cont, textvariable=self.rfc_var).pack(fill="x")
+
+        tk.Label(cont, text="⚠ La firma rápida es firma electrónica SIMPLE: no tiene la validez de la "
+                            "e.firma (PAdES) ni detecta alteraciones del PDF.",
+                 bg=BG, fg="#fbbf24", font=("Helvetica", 9), anchor="w",
+                 wraplength=480, justify="left").pack(fill="x", pady=(10, 0))
+
+        self.btn_firmar = tk.Button(self, text="Firmar informe (firma rápida)",
+                                    command=self.firmar_rapida,
+                                    bg="#1E3A7B", fg=BG, activebackground="#2a4fa8",
+                                    font=("Helvetica", 12, "bold"), relief="flat", height=2)
+        self.btn_firmar.pack(fill="x", padx=24, pady=(14, 6))
+
+        self.estado = tk.Label(self, text="", bg=BG, fg="#8a97ad",
+                               font=("Helvetica", 10), wraplength=510, justify="left")
+        self.estado.pack(fill="x", padx=24)
+
+        self.after(100, self._refrescar_licencia)
+        self.after(200, self._cargar_firma_nube)
+
+    def _cargar_firma_nube(self):
+        """Descarga la firma guardada del usuario (panel web), si existe."""
+        try:
+            data_url = self.nube.mi_firma()
+            if data_url:
+                self.firma_rapida_bytes = png_de_dataurl(data_url)
+                self.firma_rapida_origen = "nube"
+                self.firma_estado_var.set("✓ Usando tu firma guardada del panel web")
+            elif self.firma_rapida_origen != "archivo":
+                self.firma_rapida_bytes = None
+                self.firma_estado_var.set("No tienes firma guardada — carga una imagen →")
+        except Exception:
+            if self.firma_rapida_origen != "archivo":
+                self.firma_estado_var.set("No se pudo consultar tu firma guardada — carga una imagen →")
+
+    def elegir_imagen_firma(self):
+        p = filedialog.askopenfilename(
+            title="Elige la imagen de tu firma",
+            filetypes=[("Imagen", "*.png *.jpg *.jpeg"), ("Todos", "*.*")])
+        if not p:
+            return
+        try:
+            with open(p, "rb") as f:
+                self.firma_rapida_bytes = f.read()
+            self.firma_rapida_origen = "archivo"
+            self.firma_estado_var.set(f"✓ Imagen: {os.path.basename(p)}")
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo leer la imagen: {e}")
+
+    def firmar_rapida(self):
+        try:
+            if not self.pdf_path:
+                return messagebox.showwarning("Falta", "Elige el informe PDF.")
+            if not self.firma_rapida_bytes:
+                return messagebox.showwarning(
+                    "Falta", "No hay imagen de firma. Guárdala en el panel web "
+                             "(tarjeta 'Mi firma rápida') o carga una imagen aquí.")
+            nombre = self.nombre_var.get().strip()
+            if not nombre:
+                return messagebox.showwarning("Falta", "Escribe el nombre del firmante.")
+            rol = self.rol_var.get()
+            etiqueta = "CALIBRÓ" if rol == "CALIBRO" else "REVISÓ"
+
+            self.estado.config(text="Validando suscripción…", fg="#cfd8e6"); self.update()
+            lic = self.nube.licencia()
+            self.licencia = lic
+            if not lic.get("puede_firmar"):
+                self.btn_firmar.config(state="disabled")
+                self.estado.config(text=f"✗ {lic.get('mensaje', 'La firma está deshabilitada.')}", fg="#fca5a5")
+                return messagebox.showwarning("Suscripción", lic.get("mensaje", "La firma está deshabilitada."))
+
+            try:
+                aplicar_plantilla_nube(self.cfg, self.nube.config_empresa(lic["empresa_id"]))
+            except Exception:
+                pass
+
+            self.estado.config(text="Firmando…", fg="#cfd8e6"); self.update()
+            salida, ya_firmado, aviso = procesar_rapida(
+                self.pdf_path, self.cfg, rol, self.firma_rapida_bytes, nombre,
+                self.rfc_var.get().strip(), self.nube, lic["empresa_id"])
+            extra = ("\n\nEsta es la 2ª firma: el informe quedó completo."
+                     if ya_firmado else
+                     "\n\nFalta la otra firma: que la otra persona abra ESTE PDF firmado y firme con su rol.")
+            self.estado.config(text=f"✓ Firmado (firma rápida) como {etiqueta}:\n{salida}{extra}{aviso}", fg="#86efac")
+            messagebox.showinfo("Firmado", f"Informe firmado como {etiqueta}:\n{salida}{extra}{aviso}")
+        except (ErrorNube, ValueError) as e:
+            self.estado.config(text=f"✗ {e}", fg="#fca5a5")
+            messagebox.showerror("ATECFirm", str(e))
+        except Exception as e:
+            self.estado.config(text=f"✗ Error: {e}", fg="#fca5a5")
+            messagebox.showerror("Error", str(e))
+            traceback.print_exc()
 
     def _logout(self):
         self.nube.cerrar_sesion()
