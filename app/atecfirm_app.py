@@ -180,6 +180,21 @@ def leer_informe_id(pdf_bytes: bytes):
     return None
 
 
+def validar_pdf(pdf_bytes: bytes):
+    """Lanza ValueError si el archivo no es un PDF legible. Se llama ANTES de
+    crear el informe en la nube, para no dejar registros huérfanos."""
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        n = doc.page_count
+        doc.close()
+        if n < 1:
+            raise ValueError("El PDF no tiene páginas.")
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("El archivo no es un PDF válido o está dañado.")
+
+
 def preparar_pdf(pdf_bytes: bytes, cfg: dict, informe_id: str) -> bytes:
     """SOLO en PDF SIN firmar: tapa en blanco las zonas de firma (cubre QR/sellos
     viejos de la plantilla) y guarda el id del informe en los metadatos para que
@@ -227,12 +242,14 @@ ROLES = {
 
 
 def firmar_visible(pdf_bytes: bytes, cer_path: str, key_path: str,
-                   password: str, cfg: dict, rol: str) -> bytes:
+                   password: str, cfg: dict, rol: str, signer=None) -> bytes:
     """Agrega una firma e.firma (PAdES) con recuadro VISIBLE en la zona del rol
     (CALIBRO = izquierda, REVISO = derecha). Es incremental:
-    si el PDF ya tenía otra firma, esa firma anterior se conserva válida."""
+    si el PDF ya tenía otra firma, esa firma anterior se conserva válida.
+    `signer` pre-cargado permite firmar un LOTE descifrando la llave una vez."""
     rect_key, etiqueta = ROLES[rol]
-    signer = _cargar_signer(cer_path, key_path, password)
+    if signer is None:
+        signer = _cargar_signer(cer_path, key_path, password)
 
     # Geometría de la página (pymupdf top-left -> PDF bottom-left)
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -278,7 +295,8 @@ def _ruta_salida(pdf_path):
     return os.path.join(carpeta, f"{nombre} (firmado).pdf")
 
 
-def procesar(pdf_path, cfg, rol, cer, key, password, nube: ClienteNube, empresa_id: str):
+def procesar(pdf_path, cfg, rol, cer, key, password, nube: ClienteNube,
+             empresa_id: str, signer=None):
     """Orquesta una firma completa, conectada a la nube:
       1. PDF sin firmar → crea el informe en la nube (obtiene id), tapa zonas y
          guarda el id en metadatos. PDF ya firmado → lee el id de los metadatos.
@@ -288,6 +306,7 @@ def procesar(pdf_path, cfg, rol, cer, key, password, nube: ClienteNube, empresa_
     with open(pdf_path, "rb") as f:
         pdf_bytes = f.read()
 
+    validar_pdf(pdf_bytes)
     ya_firmado = tiene_firma(pdf_bytes)
 
     if not ya_firmado and leer_informe_id(pdf_bytes):
@@ -305,7 +324,7 @@ def procesar(pdf_path, cfg, rol, cer, key, password, nube: ClienteNube, empresa_
             # PDF firmado con una versión anterior (sin id): se registra como nuevo
             informe_id = nube.crear_informe(empresa_id, os.path.basename(_ruta_salida(pdf_path)))
 
-    firmado = firmar_visible(pdf_bytes, cer, key, password, cfg, rol)
+    firmado = firmar_visible(pdf_bytes, cer, key, password, cfg, rol, signer=signer)
     salida = _ruta_salida(pdf_path)
     with open(salida, "wb") as f:
         f.write(firmado)
@@ -376,6 +395,7 @@ def procesar_rapida(pdf_path, cfg, rol, imagen: bytes, nombre: str, rfc: str,
     with open(pdf_path, "rb") as f:
         pdf_bytes = f.read()
 
+    validar_pdf(pdf_bytes)
     if tiene_firma(pdf_bytes):
         raise ValueError(
             "Este PDF ya tiene una firma e.firma (PAdES). No se puede mezclar "
@@ -446,7 +466,7 @@ class App(tk.Tk):
         self.geometry("560x640")
         self.configure(bg=BG)
         self.cfg = cargar_config()
-        self.pdf_path = None
+        self.pdf_paths = []   # uno o varios PDFs (firma masiva)
         self.nube = ClienteNube(self.cfg["api"]["url"], self.cfg["api"]["anon_key"])
         self.licencia = None  # respuesta de licencia-check
         self.firma_rapida_bytes = None   # imagen PNG para el modo firma rápida
@@ -577,7 +597,7 @@ class App(tk.Tk):
         cont.pack(fill="both", expand=True, padx=24)
 
         # PDF
-        self._lbl(cont, "1. Informe PDF").pack(fill="x", pady=(6, 2))
+        self._lbl(cont, "1. Informe(s) PDF — puedes seleccionar varios a la vez").pack(fill="x", pady=(6, 2))
         fr = tk.Frame(cont, bg=BG); fr.pack(fill="x")
         self.pdf_var = tk.StringVar(value="(ningún archivo)")
         tk.Entry(fr, textvariable=self.pdf_var, state="readonly").pack(side="left", fill="x", expand=True)
@@ -653,7 +673,7 @@ class App(tk.Tk):
         cont.pack(fill="both", expand=True, padx=24)
 
         # PDF
-        self._lbl(cont, "1. Informe PDF").pack(fill="x", pady=(4, 2))
+        self._lbl(cont, "1. Informe(s) PDF — puedes seleccionar varios a la vez").pack(fill="x", pady=(4, 2))
         fr = tk.Frame(cont, bg=BG); fr.pack(fill="x")
         self.pdf_var = tk.StringVar(value="(ningún archivo)")
         tk.Entry(fr, textvariable=self.pdf_var, state="readonly").pack(side="left", fill="x", expand=True)
@@ -740,8 +760,8 @@ class App(tk.Tk):
 
     def firmar_rapida(self):
         try:
-            if not self.pdf_path:
-                return messagebox.showwarning("Falta", "Elige el informe PDF.")
+            if not self.pdf_paths:
+                return messagebox.showwarning("Falta", "Elige el o los informes PDF.")
             if not self.firma_rapida_bytes:
                 return messagebox.showwarning(
                     "Falta", "No hay imagen de firma. Guárdala en el panel web "
@@ -765,15 +785,12 @@ class App(tk.Tk):
             except Exception:
                 pass
 
-            self.estado.config(text="Firmando…", fg="#cfd8e6"); self.update()
-            salida, ya_firmado, aviso = procesar_rapida(
-                self.pdf_path, self.cfg, rol, self.firma_rapida_bytes, nombre,
-                self.rfc_var.get().strip(), self.nube, lic["empresa_id"])
-            extra = ("\n\nEsta es la 2ª firma: el informe quedó completo."
-                     if ya_firmado else
-                     "\n\nFalta la otra firma: que la otra persona abra ESTE PDF firmado y firme con su rol.")
-            self.estado.config(text=f"✓ Firmado (firma rápida) como {etiqueta}:\n{salida}{extra}{aviso}", fg="#86efac")
-            messagebox.showinfo("Firmado", f"Informe firmado como {etiqueta}:\n{salida}{extra}{aviso}")
+            empresa_id = lic["empresa_id"]
+            rfc = self.rfc_var.get().strip()
+            self._firmar_lote(
+                lambda p: procesar_rapida(p, self.cfg, rol, self.firma_rapida_bytes,
+                                          nombre, rfc, self.nube, empresa_id),
+                etiqueta, "firma rápida")
         except (ErrorNube, ValueError) as e:
             self.estado.config(text=f"✗ {e}", fg="#fca5a5")
             messagebox.showerror("ATECFirm", str(e))
@@ -812,10 +829,56 @@ class App(tk.Tk):
             self.estado.config(text=f"✗ {e}", fg="#fca5a5")
 
     def elegir_pdf(self):
-        p = filedialog.askopenfilename(filetypes=[("PDF", "*.pdf")])
-        if p:
-            self.pdf_path = p
-            self.pdf_var.set(os.path.basename(p))
+        ps = filedialog.askopenfilenames(
+            title="Elige uno o varios informes PDF",
+            filetypes=[("PDF", "*.pdf")])
+        if ps:
+            self.pdf_paths = list(ps)
+            if len(ps) == 1:
+                self.pdf_var.set(os.path.basename(ps[0]))
+            else:
+                self.pdf_var.set(f"{len(ps)} archivos seleccionados")
+
+    def _firmar_lote(self, procesa_uno, etiqueta, modo_txt):
+        """Firma todos los PDFs seleccionados con la función dada.
+        Sigue con el resto si un archivo falla; resume al final.
+        Devuelve True si al menos uno se firmó."""
+        total = len(self.pdf_paths)
+        exitos, fallos = [], []
+        for i, p in enumerate(self.pdf_paths, 1):
+            self.estado.config(
+                text=f"Firmando {i}/{total}: {os.path.basename(p)}…", fg="#cfd8e6")
+            self.update()
+            try:
+                salida, ya, _aviso = procesa_uno(p)
+                exitos.append((salida, ya))
+            except Exception as e:
+                fallos.append((os.path.basename(p), str(e)))
+
+        # Resumen
+        lineas = [f"✓ {len(exitos)} de {total} informe(s) firmados como {etiqueta} ({modo_txt})."]
+        if exitos:
+            completos = sum(1 for _, ya in exitos if ya)
+            if completos == len(exitos):
+                lineas.append("Todos quedaron con sus 2 firmas (completos).")
+            elif completos == 0:
+                lineas.append("Falta la 2ª firma: la otra persona debe abrir "
+                              "los PDF '(firmado)' y firmar con su rol.")
+            else:
+                lineas.append(f"{completos} completos y {len(exitos)-completos} esperando la 2ª firma.")
+            lineas.append(f"Carpeta: {os.path.dirname(exitos[0][0])}")
+        if fallos:
+            lineas.append(f"\n✗ {len(fallos)} con error:")
+            for nombre_f, err in fallos[:8]:
+                lineas.append(f"  • {nombre_f}: {err[:110]}")
+            if len(fallos) > 8:
+                lineas.append(f"  … y {len(fallos) - 8} más.")
+        resumen = "\n".join(lineas)
+        self.estado.config(text=resumen, fg="#86efac" if exitos and not fallos
+                           else ("#fbbf24" if exitos else "#fca5a5"))
+        (messagebox.showinfo if not fallos else messagebox.showwarning)(
+            "Resultado de la firma", resumen)
+        return bool(exitos)
 
     def verificar(self):
         p = filedialog.askopenfilename(title="Elige el PDF a verificar", filetypes=[("PDF", "*.pdf")])
@@ -868,8 +931,8 @@ class App(tk.Tk):
         cer = key = None
         etiqueta = ""
         try:
-            if not self.pdf_path:
-                return messagebox.showwarning("Falta", "Elige el informe PDF.")
+            if not self.pdf_paths:
+                return messagebox.showwarning("Falta", "Elige el o los informes PDF.")
             rol = self.rol_var.get()
             etiqueta = "CALIBRÓ" if rol == "CALIBRO" else "REVISÓ"
             cer, key = rol_paths(self.cfg, rol)
@@ -881,7 +944,7 @@ class App(tk.Tk):
             if not self.pass_var.get():
                 return messagebox.showwarning("Falta", "Escribe la contraseña de la e.firma.")
 
-            # Verificar licencia JUSTO antes de firmar
+            # Verificar licencia JUSTO antes de firmar (una vez por lote)
             self.estado.config(text="Validando suscripción…", fg="#cfd8e6"); self.update()
             lic = self.nube.licencia()
             self.licencia = lic
@@ -890,23 +953,24 @@ class App(tk.Tk):
                 self.estado.config(text=f"✗ {lic.get('mensaje', 'La firma está deshabilitada.')}", fg="#fca5a5")
                 return messagebox.showwarning("Suscripción", lic.get("mensaje", "La firma está deshabilitada."))
 
-            # Plantilla de la empresa (ajustada en el panel web); si no hay o
-            # falla la consulta, se usan los valores locales por defecto.
+            # Plantilla de la empresa (una vez por lote)
             try:
                 aplicar_plantilla_nube(self.cfg, self.nube.config_empresa(lic["empresa_id"]))
             except Exception:
                 pass
 
-            self.estado.config(text="Firmando…", fg="#cfd8e6"); self.update()
-            salida, ya_firmado, aviso = procesar(
-                self.pdf_path, self.cfg, rol, cer, key, self.pass_var.get(),
-                nube=self.nube, empresa_id=lic["empresa_id"])
+            # Descifrar la llave UNA sola vez para todo el lote: si la
+            # contraseña es incorrecta falla aquí, antes de tocar archivos.
+            self.estado.config(text="Abriendo la e.firma…", fg="#cfd8e6"); self.update()
+            signer = _cargar_signer(cer, key, self.pass_var.get())
             self.pass_var.set("")
-            extra = ("\n\nEsta es la 2ª firma: el PDF ya tenía una firma y se conservó."
-                     if ya_firmado else
-                     "\n\nFalta la otra firma: que la otra persona abra ESTE PDF firmado y firme con su rol.")
-            self.estado.config(text=f"✓ Firmado como {etiqueta}:\n{salida}{extra}{aviso}", fg="#86efac")
-            messagebox.showinfo("Firmado", f"Informe firmado como {etiqueta}:\n{salida}{extra}{aviso}")
+
+            empresa_id = lic["empresa_id"]
+            self._firmar_lote(
+                lambda p: procesar(p, self.cfg, rol, cer, key, "",
+                                   nube=self.nube, empresa_id=empresa_id,
+                                   signer=signer),
+                etiqueta, "e.firma SAT")
         except ErrorNube as e:
             self.pass_var.set("")
             self.estado.config(text=f"✗ {e}", fg="#fca5a5")

@@ -21,6 +21,16 @@ En ambos modos firman 2 personas, en 2 pasos:
   1) CALIBRÓ (quien realizó)  → recuadro izquierdo
   2) REVISÓ  (signatario)     → recuadro derecho
 
+FIRMA MASIVA
+------------
+En "Examinar…" puedes seleccionar VARIOS PDFs a la vez (Ctrl/Cmd+clic o
+Shift+clic; sin límite). Con una sola acción se firman todos:
+  · Con e.firma: la contraseña se pide UNA sola vez para todo el lote.
+  · Verás el avance ("Firmando 3/25…") y al final un resumen; si un
+    archivo falla (p. ej. está dañado), se salta y el resto continúa.
+  · Para la 2ª firma, la otra persona selecciona los PDF "(firmado)"
+    y los firma también en lote.
+
 SEGURIDAD
 ---------
 · Tu llave privada (.key) y tu contraseña NUNCA salen de esta computadora.
